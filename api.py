@@ -161,15 +161,16 @@ async def extract(
         raise HTTPException(status_code=400, detail=f"Invalid form JSON: {e}")
     
     if not form_schema:
-        raise HTTPException(status_code=400, detail="Form schema cannot be empty")
+        # Allow empty form - return reasoning only
+        form_schema = {"dummy": {"enum": ["ignore"]}}
     
-    # Validate form fields are enums (only supported type)
+    # Validate form fields are enums (only supported type by Mirage)
     for field_name, field_def in form_schema.items():
         if not isinstance(field_def, dict) or "enum" not in field_def:
             raise HTTPException(
                 status_code=400,
                 detail=f"Field '{field_name}' must be an enum (choice) field. "
-                       f"Only enum fields are supported by Mirage. "
+                       f"Only enum fields are supported by Mirage extract(). "
                        f"Format: {{\"field\": {{\"enum\": [\"choice1\", \"choice2\"]}}}}"
             )
         if not isinstance(field_def["enum"], list) or len(field_def["enum"]) == 0:
@@ -199,19 +200,60 @@ async def extract(
             os.unlink(tmp_path)
 
 @app.post("/predict", response_model=PredictResponse)
-async def predict(file: UploadFile = File(...)):
+async def predict(
+    file: UploadFile = File(...),
+    sections: Optional[str] = Form(default=None),
+    fields: Optional[str] = Form(default=None),
+    mask_format: Optional[str] = Form(default=None),
+    conf: Optional[float] = Form(default=None),
+    text_conf: Optional[float] = Form(default=None),
+    max_objects: Optional[int] = Form(default=None),
+    max_text_lines: Optional[int] = Form(default=None),
+    max_tokens: Optional[int] = Form(default=None),
+    language: Optional[str] = Form(default=None)
+):
     """
-    Full OCR + scene understanding from image.
+    Full OCR + scene understanding from image (unrestricted output).
     
-    Returns complete Mirage output: scene, objects, text, regions, relations, reasoning.
+    Returns complete Mirage output: scene, objects, text, regions, relations, events, reasoning.
+    
+    Optional filters:
+    - sections: comma-separated list (scene, objects, text, regions, relations, events, reasoning)
+    - fields: comma-separated list (bbox, score, mask, etc.)
+    - mask_format: polygons | bitmaps | rle
+    - conf: minimum object detection score
+    - text_conf: minimum text detection score
+    - max_objects: limit objects
+    - max_text_lines: limit text lines
+    - max_tokens: limit output tokens
+    - language: description language (en, de, fr, es, it, nl, pl)
     """
     validate_file(file)
     
     tmp_path = save_temp_image(file)
     
+    # Build options dict
+    options = {}
+    if sections:
+        options["sections"] = [s.strip() for s in sections.split(",")]
+    if fields:
+        options["fields"] = [f.strip() for f in fields.split(",")]
+    if mask_format:
+        options["mask_format"] = mask_format
+    if conf is not None:
+        options["conf"] = conf
+    if text_conf is not None:
+        options["text_conf"] = text_conf
+    if max_objects is not None:
+        options["max_objects"] = max_objects
+    if max_text_lines is not None:
+        options["max_text_lines"] = max_text_lines
+    if max_tokens is not None:
+        options["max_tokens"] = max_tokens
+    
     try:
         mirage = get_vision()
-        result = mirage.describe(tmp_path)
+        result = mirage.describe(tmp_path, options=options if options else None, language=language)
         
         return {
             "filename": file.filename,
