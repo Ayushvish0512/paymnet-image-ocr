@@ -5,16 +5,24 @@ Endpoints:
 - POST /extract - Structured form extraction from single image
 - POST /predict - Full OCR + scene understanding from single image
 - POST /predict-batch - Batch OCR for multiple images
+- POST /jobs - Create a new batch job
+- GET /jobs/{job_id} - Get job status
+- WS /ws/{job_id} - WebSocket for real-time progress
 - GET /health - Health check
 """
 import os
 import json
 import tempfile
 import shutil
+import uuid
+import asyncio
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
+from dataclasses import dataclass, field
+from enum import Enum
+from datetime import datetime
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, Form, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -26,6 +34,83 @@ MODEL_PATH = Path(__file__).parent / "Model" / "mirage.cact"
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 MAX_BATCH_SIZE = 10
+
+# ─── Job Tracking ────────────────────────────────────────────────────────
+class JobStatus(str, Enum):
+    PENDING = "pending"
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+class ItemStatus(str, Enum):
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    DONE = "done"
+    ERROR = "error"
+
+@dataclass
+class JobItem:
+    id: str
+    filename: str
+    status: ItemStatus = ItemStatus.QUEUED
+    progress: int = 0
+    result: Optional[Dict] = None
+    error: Optional[str] = None
+
+@dataclass
+class Job:
+    id: str
+    status: JobStatus = JobStatus.PENDING
+    items: List[JobItem] = field(default_factory=list)
+    created_at: datetime = field(default_factory=datetime.now)
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    total: int = 0
+    completed: int = 0
+    failed: int = 0
+
+# In-memory job store (for V1 - no persistence)
+jobs: Dict[str, Job] = {}
+websocket_connections: Dict[str, List[WebSocket]] = {}
+
+async def broadcast_progress(job_id: str):
+    """Send progress update to all connected WebSocket clients."""
+    if job_id not in websocket_connections:
+        return
+    
+    job = jobs.get(job_id)
+    if not job:
+        return
+    
+    progress_data = {
+        "job_id": job_id,
+        "status": job.status.value,
+        "total": job.total,
+        "completed": job.completed,
+        "failed": job.failed,
+        "progress_percent": int((job.completed + job.failed) / job.total * 100) if job.total > 0 else 0,
+        "items": [
+            {
+                "id": item.id,
+                "filename": item.filename,
+                "status": item.status.value,
+                "progress": item.progress,
+                "error": item.error
+            }
+            for item in job.items
+        ]
+    }
+    
+    dead_connections = []
+    for ws in websocket_connections[job_id]:
+        try:
+            await ws.send_json(progress_data)
+        except:
+            dead_connections.append(ws)
+    
+    for ws in dead_connections:
+        websocket_connections[job_id].remove(ws)
 
 # ─── Load Mirage model once at startup ───────────────────────────────────
 vision = None
@@ -54,17 +139,15 @@ app.add_middleware(
 )
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
+import io
+
 def validate_file(file: UploadFile) -> None:
-    """Validate uploaded file type and size."""
-    # Check extension
     ext = Path(file.filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported file type: {ext}. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
         )
-    
-    # Check content type
     if not file.content_type or not file.content_type.startswith("image/"):
         if ext != ".pdf":
             raise HTTPException(
@@ -73,7 +156,6 @@ def validate_file(file: UploadFile) -> None:
             )
 
 def save_temp_image(file: UploadFile) -> str:
-    """Save uploaded file to temp location and return path."""
     ext = Path(file.filename).suffix.lower()
     with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
         tmp_path = tmp.name
@@ -84,11 +166,9 @@ def save_temp_image(file: UploadFile) -> str:
             os.unlink(tmp_path)
             raise HTTPException(status_code=413, detail=f"File too large. Max {MAX_FILE_SIZE // (1024*1024)} MB")
         
-        # Validate it's a real image by opening with PIL
         img = Image.open(io.BytesIO(contents))
         img.verify()
         
-        # Re-open and save as RGB (Mirage expects RGB)
         img = Image.open(io.BytesIO(contents))
         img = img.convert("RGB")
         img.save(tmp_path)
@@ -99,105 +179,275 @@ def save_temp_image(file: UploadFile) -> str:
             os.unlink(tmp_path)
         raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
 
-# Need io import
-import io
-
-# ─── Default payment form schema (generic - user can override) ────
-# Mirage only supports enum (choice) fields for structured extraction.
-# For complete OCR output, use /predict endpoint instead.
+# ─── Default payment form schema ────
 DEFAULT_FORM_SCHEMA = {
     "Category": {"enum": ["Payment", "Invoice", "Receipt", "Bill", "Statement", "Other"]},
     "Status": {"enum": ["Success", "Failed", "Pending", "Processing", "Unknown"]},
+    "Payment Method": {"enum": ["UPI", "Credit Card", "Debit Card", "Net Banking", "Wallet", "Cash", "Other"]},
 }
 
 # ─── Request/Response Models ─────────────────────────────────────────────
-class ExtractResponse(BaseModel):
-    filename: str
-    form: dict
-    reasoning: Optional[str] = None
+class JobCreateResponse(BaseModel):
+    job_id: str
+    status: str
+    total: int
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    status: str
+    total: int
+    completed: int
+    failed: int
+    progress_percent: int
+    items: List[Dict]
+    created_at: str
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
 
 class PredictResponse(BaseModel):
     filename: str
-    result: dict
+    result: Dict
 
 class BatchResponse(BaseModel):
-    results: List[dict]
+    results: List[Dict]
 
 class HealthResponse(BaseModel):
     status: str
     model: str
     model_loaded: bool
+    active_jobs: int
 
 # ─── Endpoints ───────────────────────────────────────────────────────────
 
 @app.get("/health", response_model=HealthResponse)
 async def health():
-    """Health check endpoint."""
     return {
         "status": "ok",
         "model": "mirage.cact",
-        "model_loaded": vision is not None
+        "model_loaded": vision is not None,
+        "active_jobs": len([j for j in jobs.values() if j.status in (JobStatus.QUEUED, JobStatus.PROCESSING)])
     }
 
-@app.post("/extract", response_model=ExtractResponse)
-async def extract(
-    file: UploadFile = File(...),
-    form: str = Form(default=json.dumps(DEFAULT_FORM_SCHEMA))
+@app.post("/jobs", response_model=JobCreateResponse)
+async def create_job(
+    files: List[UploadFile] = File(...),
+    sections: Optional[str] = Form(default=None),
+    fields: Optional[str] = Form(default=None),
+    mask_format: Optional[str] = Form(default=None),
+    conf: Optional[float] = Form(default=None),
+    text_conf: Optional[float] = Form(default=None),
+    max_objects: Optional[int] = Form(default=None),
+    max_text_lines: Optional[int] = Form(default=None),
+    max_tokens: Optional[int] = Form(default=None),
+    language: Optional[str] = Form(default=None),
+    upload_ids: Optional[str] = Form(default=None)  # JSON array of frontend upload IDs
 ):
     """
-    Structured form extraction from payment receipt image.
-    
-    - **file**: Image file (PNG, JPG, JPEG, WEBP, PDF)
-    - **form**: JSON string defining extraction schema (enum fields only)
-    
-    Returns extracted values with probabilities for each enum choice.
+    Create a new batch OCR job. Returns job_id for tracking.
     """
-    validate_file(file)
+    if len(files) > MAX_BATCH_SIZE:
+        raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
     
-    # Parse form schema
-    try:
-        form_schema = json.loads(form)
-    except json.JSONDecodeError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid form JSON: {e}")
+    # Parse frontend upload IDs if provided
+    frontend_ids = []
+    if upload_ids:
+        try:
+            frontend_ids = json.loads(upload_ids)
+            if not isinstance(frontend_ids, list):
+                frontend_ids = []
+        except:
+            frontend_ids = []
     
-    if not form_schema:
-        # Allow empty form - return reasoning only
-        form_schema = {"dummy": {"enum": ["ignore"]}}
-    
-    # Validate form fields are enums (only supported type by Mirage)
-    for field_name, field_def in form_schema.items():
-        if not isinstance(field_def, dict) or "enum" not in field_def:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Field '{field_name}' must be an enum (choice) field. "
-                       f"Only enum fields are supported by Mirage extract(). "
-                       f"Format: {{\"field\": {{\"enum\": [\"choice1\", \"choice2\"]}}}}"
-            )
-        if not isinstance(field_def["enum"], list) or len(field_def["enum"]) == 0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Field '{field_name}' enum must be a non-empty list"
-            )
-    
-    # Save temp file
-    tmp_path = save_temp_image(file)
-    
-    try:
-        # Run Mirage extraction
-        mirage = get_vision()
-        result = mirage.extract(tmp_path, form_schema)
+    # Validate and save all files to temp locations first (before request ends)
+    temp_files = []
+    for idx, file in enumerate(files):
+        validate_file(file)
+        ext = Path(file.filename).suffix.lower()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp_path = tmp.name
         
-        return {
-            "filename": file.filename,
-            "form": result.get("form", {}),
-            "reasoning": result.get("reasoning", "")
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
-    finally:
-        # Cleanup temp file
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        try:
+            contents = file.file.read()
+            if len(contents) > MAX_FILE_SIZE:
+                os.unlink(tmp_path)
+                raise HTTPException(status_code=413, detail=f"File too large. Max {MAX_FILE_SIZE // (1024*1024)} MB")
+            
+            img = Image.open(io.BytesIO(contents))
+            img.verify()
+            
+            img = Image.open(io.BytesIO(contents))
+            img = img.convert("RGB")
+            img.save(tmp_path)
+            
+            temp_files.append((file.filename, tmp_path))
+        except Exception as e:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
+    
+    # Create job
+    job_id = str(uuid.uuid4())[:8]
+    job = Job(id=job_id, total=len(files))
+    
+    # Build options
+    options = {}
+    if sections:
+        options["sections"] = [s.strip() for s in sections.split(",")]
+    if fields:
+        options["fields"] = [f.strip() for f in fields.split(",")]
+    if mask_format:
+        options["mask_format"] = mask_format
+    if conf is not None:
+        options["conf"] = conf
+    if text_conf is not None:
+        options["text_conf"] = text_conf
+    if max_objects is not None:
+        options["max_objects"] = max_objects
+    if max_text_lines is not None:
+        options["max_text_lines"] = max_text_lines
+    if max_tokens is not None:
+        options["max_tokens"] = max_tokens
+    
+    # Create job items - use frontend upload IDs if provided
+    for idx, (filename, _) in enumerate(temp_files):
+        item_id = frontend_ids[idx] if idx < len(frontend_ids) else str(uuid.uuid4())[:8]
+        item = JobItem(
+            id=item_id,
+            filename=filename
+        )
+        job.items.append(item)
+    
+    jobs[job_id] = job
+    
+    # Start processing in background with pre-saved temp files
+    asyncio.create_task(process_job(job_id, temp_files, options, language))
+    
+    return {
+        "job_id": job_id,
+        "status": job.status.value,
+        "total": job.total
+    }
+
+@app.get("/jobs/{job_id}", response_model=JobStatusResponse)
+async def get_job_status(job_id: str):
+    """Get job status and progress."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    return {
+        "job_id": job.id,
+        "status": job.status.value,
+        "total": job.total,
+        "completed": job.completed,
+        "failed": job.failed,
+        "progress_percent": int((job.completed + job.failed) / job.total * 100) if job.total > 0 else 0,
+        "items": [
+            {
+                "id": item.id,
+                "filename": item.filename,
+                "status": item.status.value,
+                "progress": item.progress,
+                "error": item.error
+            }
+            for item in job.items
+        ],
+        "created_at": job.created_at.isoformat(),
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None
+    }
+
+@app.websocket("/ws/{job_id}")
+async def websocket_progress(websocket: WebSocket, job_id: str):
+    """WebSocket for real-time progress updates."""
+    await websocket.accept()
+    
+    if job_id not in websocket_connections:
+        websocket_connections[job_id] = []
+    websocket_connections[job_id].append(websocket)
+    
+    # Send initial status
+    job = jobs.get(job_id)
+    if job:
+        await websocket.send_json({
+            "job_id": job_id,
+            "status": job.status.value,
+            "total": job.total,
+            "completed": job.completed,
+            "failed": job.failed,
+            "progress_percent": int((job.completed + job.failed) / job.total * 100) if job.total > 0 else 0,
+            "items": [
+                {
+                    "id": item.id,
+                    "filename": item.filename,
+                    "status": item.status.value,
+                    "progress": item.progress,
+                    "error": item.error
+                }
+                for item in job.items
+            ]
+        })
+    
+    try:
+        while True:
+            # Keep connection alive, wait for client messages (if any)
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        if job_id in websocket_connections:
+            websocket_connections[job_id].remove(websocket)
+            if not websocket_connections[job_id]:
+                del websocket_connections[job_id]
+
+async def process_job(job_id: str, files: List[UploadFile], options: Dict, language: Optional[str]):
+    """Background task to process a job."""
+    job = jobs.get(job_id)
+    if not job:
+        return
+    
+    job.status = JobStatus.PROCESSING
+    job.started_at = datetime.now()
+    await broadcast_progress(job_id)
+    
+    mirage = get_vision()
+    
+    for idx, (file, item) in enumerate(zip(files, job.items)):
+        item.status = ItemStatus.PROCESSING
+        item.progress = 10
+        job.status = JobStatus.PROCESSING
+        await broadcast_progress(job_id)
+        
+        tmp_path = None
+        try:
+            # Save temp file
+            tmp_path = save_temp_image(file)
+            item.progress = 30
+            await broadcast_progress(job_id)
+            
+            # Run Mirage
+            result = mirage.describe(tmp_path, options=options if options else None, language=language)
+            item.progress = 80
+            await broadcast_progress(job_id)
+            
+            item.result = result
+            item.status = ItemStatus.DONE
+            item.progress = 100
+            job.completed += 1
+            
+        except Exception as e:
+            item.status = ItemStatus.ERROR
+            item.error = str(e)
+            job.failed += 1
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        
+        await broadcast_progress(job_id)
+    
+    job.status = JobStatus.COMPLETED
+    job.completed_at = datetime.now()
+    await broadcast_progress(job_id)
+
+# ─── Original endpoints (kept for compatibility) ─────────────────────────
 
 @app.post("/predict", response_model=PredictResponse)
 async def predict(
@@ -212,27 +462,9 @@ async def predict(
     max_tokens: Optional[int] = Form(default=None),
     language: Optional[str] = Form(default=None)
 ):
-    """
-    Full OCR + scene understanding from image (unrestricted output).
-    
-    Returns complete Mirage output: scene, objects, text, regions, relations, events, reasoning.
-    
-    Optional filters:
-    - sections: comma-separated list (scene, objects, text, regions, relations, events, reasoning)
-    - fields: comma-separated list (bbox, score, mask, etc.)
-    - mask_format: polygons | bitmaps | rle
-    - conf: minimum object detection score
-    - text_conf: minimum text detection score
-    - max_objects: limit objects
-    - max_text_lines: limit text lines
-    - max_tokens: limit output tokens
-    - language: description language (en, de, fr, es, it, nl, pl)
-    """
     validate_file(file)
-    
     tmp_path = save_temp_image(file)
     
-    # Build options dict
     options = {}
     if sections:
         options["sections"] = [s.strip() for s in sections.split(",")]
@@ -254,11 +486,7 @@ async def predict(
     try:
         mirage = get_vision()
         result = mirage.describe(tmp_path, options=options if options else None, language=language)
-        
-        return {
-            "filename": file.filename,
-            "result": result
-        }
+        return {"filename": file.filename, "result": result}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
     finally:
@@ -278,16 +506,9 @@ async def predict_batch(
     max_tokens: Optional[int] = Form(default=None),
     language: Optional[str] = Form(default=None)
 ):
-    """
-    Batch OCR for multiple images (sequential processing).
-    
-    Returns list of results for each image.
-    Supports same optional filters as /predict.
-    """
     if len(files) > MAX_BATCH_SIZE:
         raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
     
-    # Build options dict
     options = {}
     if sections:
         options["sections"] = [s.strip() for s in sections.split(",")]
@@ -307,34 +528,56 @@ async def predict_batch(
         options["max_tokens"] = max_tokens
     
     results = []
-    
     for file in files:
         validate_file(file)
         tmp_path = save_temp_image(file)
-        
         try:
             mirage = get_vision()
             result = mirage.describe(tmp_path, options=options if options else None, language=language)
-            results.append({
-                "filename": file.filename,
-                "result": result,
-                "error": None
-            })
+            results.append({"filename": file.filename, "result": result, "error": None})
         except Exception as e:
-            results.append({
-                "filename": file.filename,
-                "result": None,
-                "error": str(e)
-            })
+            results.append({"filename": file.filename, "result": None, "error": str(e)})
         finally:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
     
     return {"results": results}
 
-# ─── Run ─────────────────────────────────────────────────────────────────
+@app.post("/extract")
+async def extract(
+    file: UploadFile = File(...),
+    form: str = Form(default=json.dumps(DEFAULT_FORM_SCHEMA))
+):
+    validate_file(file)
+    
+    try:
+        form_schema = json.loads(form)
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid form JSON: {e}")
+    
+    if not form_schema:
+        form_schema = {"dummy": {"enum": ["ignore"]}}
+    
+    for field_name, field_def in form_schema.items():
+        if not isinstance(field_def, dict) or "enum" not in field_def:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Field '{field_name}' must be an enum (choice) field. "
+                       f"Only enum fields are supported by Mirage extract()."
+            )
+    
+    tmp_path = save_temp_image(file)
+    try:
+        mirage = get_vision()
+        result = mirage.extract(tmp_path, form_schema)
+        return {"filename": file.filename, "form": result.get("form", {}), "reasoning": result.get("reasoning", "")}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
 if __name__ == "__main__":
     import uvicorn
-    # Pre-load model on startup
     get_vision()
     uvicorn.run(app, host="0.0.0.0", port=8000)
