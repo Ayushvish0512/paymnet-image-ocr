@@ -4,9 +4,9 @@ from PIL import Image, ImageDraw, ImageFont
 import json
 
 vision = cactus.Mirage(weights="Model/mirage.cact")
-result = vision.describe("WhatsApp Image 2026-11-18 at 3.11.06 PM.jpeg")
+result = vision.describe("Test image/Title1794396796751.png")
 
-img = Image.open("WhatsApp Image 2026-11-18 at 3.11.06 PM.jpeg").convert("RGB")
+img = Image.open("Test image/Title1794396796751.png").convert("RGB")
 draw = ImageDraw.Draw(img)
 
 try:

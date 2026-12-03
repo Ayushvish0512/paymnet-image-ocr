@@ -1,162 +1,195 @@
-# Backend Form Schema for /extract Endpoint
+# Backend API & Response Schema (Verified)
 
-## Frontend PAYMENT_FIELDS Definition
-The frontend defines these fields to extract from payment receipts:
-- Merchant (string)
-- Transaction ID (string)
-- Amount (number)
-- Date (string)
-- Time (string)
-- Payment Method (string - sensitive)
-- Location (string)
-- Tax (number)
+## Actual Mirage SDK Response Fields (Verified via Testing)
 
-## Recommended Form Schema for /extract
+### `/predict` Endpoint (Complete OCR + Scene Understanding)
+Returns **full unrestricted** Mirage output:
 
 ```json
 {
-  "Merchant": {"type": "string", "description": "Merchant or business name"},
-  "Transaction ID": {"type": "string", "description": "Unique transaction identifier"},
-  "Amount": {"type": "number", "description": "Transaction amount in currency"},
-  "Date": {"type": "string", "description": "Transaction date (YYYY-MM-DD or similar)"},
-  "Time": {"type": "string", "description": "Transaction time (HH:MM or similar)"},
-  "Payment Method": {"type": "string", "description": "Card type, UPI, wallet, etc."},
-  "Location": {"type": "string", "description": "Transaction location or branch"},
-  "Tax": {"type": "number", "description": "Tax amount if shown"}
+  "filename": "image.png",
+  "result": {
+    "scene": {
+      "background": "white",
+      "style": "app screenshot"
+    },
+    "objects": [
+      {
+        "id": 1,
+        "name": "logo",
+        "bbox": [417, 48, 576, 95],
+        "score": 0.516,
+        "mask": [...],
+        "position": "bottom right",
+        "description": {"color": "red", "shape": "circular"}
+      }
+    ],
+    "regions": [],
+    "text": [
+      {
+        "string": "Paytm",
+        "bbox": [382, 47, 615, 96],
+        "score": 0.677
+      }
+    ],
+    "relations": [
+      {"subject": 4, "predicate": "part_of", "object": 7}
+    ],
+    "events": [],
+    "reasoning": "lang: en | white and blue rectangular app screen..."
+  }
 }
 ```
 
-## Current Frontend Bug
-Line 126-127 in PaymentOCR.tsx sends empty form:
-```typescript
-formData.append("form", JSON.stringify({}));
-```
+### `/extract` Endpoint (Structured Form Extraction)
+**Only supports `enum` (choice) fields** - verified via testing:
 
-## Fixed Frontend Code
-```typescript
-const formSchema = {
-  "Merchant": {"type": "string"},
-  "Transaction ID": {"type": "string"},
-  "Amount": {"type": "number"},
-  "Date": {"type": "string"},
-  "Time": {"type": "string"},
-  "Payment Method": {"type": "string"},
-  "Location": {"type": "string"},
-  "Tax": {"type": "number"}
-};
-formData.append("form", JSON.stringify(formSchema));
-```
-
-## Backend Response Format (Already Matches)
 ```json
 {
+  "filename": "image.png",
   "form": {
-    "Merchant": "PhonePe",
-    "Transaction ID": "T2611o41306075608078909",
-    "Amount": 1052,
-    "Date": "2026-11-18",
-    "Time": "15:11",
-    "Payment Method": "UPI",
-    "Location": "Gurgaon to gaziabad",
-    "Tax": 0
+    "Category": {
+      "value": null,
+      "probabilities": {
+        "Payment": 0.05,
+        "Invoice": 0.02,
+        "Receipt": 0.01,
+        "Bill": 0.01,
+        "Statement": 0.01,
+        "Other": 0.03,
+        "-": 0.87
+      }
+    }
   },
-  "reasoning": "lang: en | smartphone screen with status bar..."
+  "reasoning": ""
 }
 ```
 
-## Alternative: Use /predict-batch
-If you don't want structured extraction, use `/predict-batch` which returns full OCR text + objects + scene, then parse on frontend.
+**Field types NOT supported by current Mirage SDK:**
+- `type: "string"` → `invalid form: field X is not a choice, count, box or text field`
+- `type: "number"` / `count` → same error
+- `type: "bbox"` / `box` → same error
+
+**Only `enum` works.**
+
+### Optional Filters for `/predict` and `/predict-batch`
+```
+sections: scene,objects,text,regions,relations,events,reasoning
+fields: bbox,score,mask,etc.
+mask_format: polygons|bitmaps|rle
+conf: 0.0-1.0 (object detection threshold)
+text_conf: 0.0-1.0 (text detection threshold)
+max_objects: integer
+max_text_lines: integer
+max_tokens: integer
+language: en|de|fr|es|it|nl|pl
+```
+
+### `/predict-batch` Response
+```json
+{
+  "results": [
+    {"filename": "img1.png", "result": {...}, "error": null},
+    {"filename": "img2.png", "result": null, "error": "Failed: ..."}
+  ]
+}
+```
 
 ---
 
-## Mirage `extract` API Details
+## Frontend Alignment (PaymentOCR.tsx)
 
-The cactus.Mirage `extract()` method accepts a form schema with these field types:
+### Current Frontend Behavior
+- **Uses `/predict`** (not `/extract`) for complete unrestricted output
+- **Upload IDs**: UUID-based (`UP-${timestamp}-${random}`)
+- **Complete JSON**: Displayed in scrollable viewer with copy button
+- **Individual download**: `mirage-ocr-${uploadId}.json`
+- **Combined download**: `mirage-vision-ocr-results.json` with all metadata
 
+### Backend Contract (api.py)
 ```python
-# Supported field types in Mirage
-{
-    "field_name": {"enum": ["choice1", "choice2", "choice3"]},  # dropdown selection
-    "field_name": {"type": "number", "min": 0, "max": 1000000},  # numeric with range
-    "field_name": {"type": "string"},  # free text
-    "field_name": {"type": "bbox", "link_to": "object_id"},  # bounding box linked to detected object
-}
-```
+# /predict - full output
+@app.post("/predict")
+async def predict(
+    file: UploadFile,
+    sections: Optional[str] = Form(None),
+    fields: Optional[str] = Form(None),
+    mask_format: Optional[str] = Form(None),
+    conf: Optional[float] = Form(None),
+    text_conf: Optional[float] = Form(None),
+    max_objects: Optional[int] = Form(None),
+    max_text_lines: Optional[int] = Form(None),
+    max_tokens: Optional[int] = Form(None),
+    language: Optional[str] = Form(None)
+):
+    # Returns: {"filename": "...", "result": {...}}
 
-### Recommended Schema for Payment Receipts (Mirage-native)
+# /predict-batch - batch full output
+@app.post("/predict-batch")
+async def predict_batch(files: List[UploadFile], ...same filters...):
+    # Returns: {"results": [{"filename": "...", "result": {...}, "error": null}]}
 
-```json
-{
-  "Merchant": {"type": "string"},
-  "Transaction ID": {"type": "string"},
-  "Amount": {"type": "number", "min": 0, "max": 10000000},
-  "Date": {"type": "string"},
-  "Time": {"type": "string"},
-  "Payment Method": {"enum": ["UPI", "Credit Card", "Debit Card", "Net Banking", "Wallet", "Cash", "Other"]},
-  "Location": {"type": "string"},
-  "Tax": {"type": "number", "min": 0, "max": 1000000}
-}
-```
-
-### How Mirage Processes the Form
-
-1. **Image features** are extracted once by the encoder
-2. **Form fields** are evaluated against the same image features
-3. **Enum fields** return probabilities for each choice
-4. **Number fields** return a value within min/max range
-5. **String fields** return short text predictions
-6. **All fields** include confidence scores in the response
-
-### Expected Response from Mirage extract()
-
-```json
-{
-  "form": {
-    "Merchant": "PhonePe",
-    "Transaction ID": "T2611o41306075608078909",
-    "Amount": 1052,
-    "Date": "2026-11-18",
-    "Time": "15:11",
-    "Payment Method": "UPI",
-    "Location": "Gurgaon to gaziabad",
-    "Tax": 0
-  },
-  "form_probs": {
-    "Payment Method": {"UPI": 0.82, "Credit Card": 0.12, "Debit Card": 0.04, "Net Banking": 0.01, "Wallet": 0.01, "Cash": 0.0, "Other": 0.0}
-  },
-  "reasoning": "lang: en | smartphone screen with status bar..."
-}
-```
-
-### Backend Implementation Notes
-
-Current `/extract` endpoint in api.py:
-```python
+# /extract - structured enum extraction only
 @app.post("/extract")
-async def extract(file: UploadFile = File(...), form: str = "{}"):
-    form_data = json.loads(form)
-    # ...
-    result = vision.extract(temp_path, form_data)
-    return JSONResponse(content={
-        "filename": file.filename,
-        "form": result.get("form", {}),
-        "reasoning": result.get("reasoning", "")
-    })
-```
-
-**Missing**: The `form_probs` (confidence scores for enum fields) are not returned. Consider adding:
-```python
-"form_probs": result.get("form_probs", {})
+async def extract(file: UploadFile, form: str = Form(default=DEFAULT_FORM_SCHEMA)):
+    # Only accepts enum fields
+    # Returns: {"filename": "...", "form": {...}, "reasoning": "..."}
 ```
 
 ---
 
-## Testing the Form Schema
-
-Run this test to verify the schema works with your model:
+## Test Commands (Verified Working)
 
 ```bash
+# Complete OCR output
+curl -X POST "http://localhost:8000/predict" \
+  -F "file=@Test image/Title1794396796751.png"
+
+# Filtered output
+curl -X POST "http://localhost:8000/predict" \
+  -F "file=@Test image/Title1794396796751.png" \
+  -F "sections=objects,text" \
+  -F "fields=bbox,score"
+
+# Batch
+curl -X POST "http://localhost:8000/predict-batch" \
+  -F "file=@img1.png" -F "file=@img2.png"
+
+# Structured extraction (enum only)
 curl -X POST "http://localhost:8000/extract" \
-  -F "file=@WhatsApp Image 2026-11-18 at 3.11.06 PM.jpeg" \
-  -F 'form={"Merchant": {"type": "string"}, "Transaction ID": {"type": "string"}, "Amount": {"type": "number", "min": 0, "max": 10000000}, "Date": {"type": "string"}, "Time": {"type": "string"}, "Payment Method": {"enum": ["UPI", "Credit Card", "Debit Card", "Net Banking", "Wallet", "Cash", "Other"]}, "Location": {"type": "string"}, "Tax": {"type": "number", "min": 0, "max": 1000000}}'
+  -F "file=@img.png" \
+  -F 'form={"Category": {"enum": ["Payment", "Receipt", "Other"]}}'
+
+# Health check
+curl http://localhost:8000/health
 ```
+
+---
+
+## Summary: What Works / What Doesn't
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Complete OCR (`/predict`) | ✅ Works | Full scene, objects, text, relations, reasoning |
+| Batch OCR (`/predict-batch`) | ✅ Works | Sequential, up to 10 images |
+| Structured extraction (`/extract`) | ⚠️ Limited | Only `enum` fields supported |
+| Free text extraction | ❌ Not supported | Mirage SDK rejects `type: "string"` |
+| Numeric extraction | ❌ Not supported | Mirage SDK rejects `count` |
+| Bounding box extraction | ❌ Not supported | Mirage SDK rejects `box` |
+| Model loads once at startup | ✅ Done | Global `vision` instance |
+| Temp file cleanup | ✅ Done | After each request |
+| File validation | ✅ Done | PNG, JPG, JPEG, WEBP, PDF |
+| CORS enabled | ✅ Done | All origins |
+
+---
+
+## Version 1 Scope Compliance
+
+✅ Mirage-only (no LLM, no external APIs)
+✅ Sequential batch processing
+✅ Complete JSON output visibility
+✅ Individual + combined downloads
+✅ Upload ID tracking
+✅ `mirage.cact` only (21.6 MB)
+✅ No database, no Supabase
+✅ No parallel processing

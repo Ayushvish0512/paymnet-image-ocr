@@ -266,14 +266,45 @@ async def predict(
             os.unlink(tmp_path)
 
 @app.post("/predict-batch", response_model=BatchResponse)
-async def predict_batch(files: List[UploadFile] = File(...)):
+async def predict_batch(
+    files: List[UploadFile] = File(...),
+    sections: Optional[str] = Form(default=None),
+    fields: Optional[str] = Form(default=None),
+    mask_format: Optional[str] = Form(default=None),
+    conf: Optional[float] = Form(default=None),
+    text_conf: Optional[float] = Form(default=None),
+    max_objects: Optional[int] = Form(default=None),
+    max_text_lines: Optional[int] = Form(default=None),
+    max_tokens: Optional[int] = Form(default=None),
+    language: Optional[str] = Form(default=None)
+):
     """
     Batch OCR for multiple images (sequential processing).
     
     Returns list of results for each image.
+    Supports same optional filters as /predict.
     """
     if len(files) > MAX_BATCH_SIZE:
         raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
+    
+    # Build options dict
+    options = {}
+    if sections:
+        options["sections"] = [s.strip() for s in sections.split(",")]
+    if fields:
+        options["fields"] = [f.strip() for f in fields.split(",")]
+    if mask_format:
+        options["mask_format"] = mask_format
+    if conf is not None:
+        options["conf"] = conf
+    if text_conf is not None:
+        options["text_conf"] = text_conf
+    if max_objects is not None:
+        options["max_objects"] = max_objects
+    if max_text_lines is not None:
+        options["max_text_lines"] = max_text_lines
+    if max_tokens is not None:
+        options["max_tokens"] = max_tokens
     
     results = []
     
@@ -283,7 +314,7 @@ async def predict_batch(files: List[UploadFile] = File(...)):
         
         try:
             mirage = get_vision()
-            result = mirage.describe(tmp_path)
+            result = mirage.describe(tmp_path, options=options if options else None, language=language)
             results.append({
                 "filename": file.filename,
                 "result": result,
