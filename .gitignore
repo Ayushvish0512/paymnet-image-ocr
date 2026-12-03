@@ -3,3 +3,8 @@ Model/
 __pycache__/
 *.pyc
 .cache/
+*.png
+*.jpg
+*.jpeg
+*.pdf
+*.webp
