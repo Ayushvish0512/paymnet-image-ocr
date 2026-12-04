@@ -10,11 +10,18 @@ Endpoints:
 - WS /ws/{job_id} - WebSocket for real-time progress
 - GET /health - Health check
 """
-# Disable Hugging Face Hub completely - must be set before importing cactus
+# Disable Hugging Face Hub in production only - must be set before importing cactus
 import os
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["HF_TOKEN"] = ""
-os.environ["HF_HOME"] = "/opt/render/project/src/.hf_cache"
+from pathlib import Path
+# On Render, RENDER=1 is set automatically. Locally allow HF for runtime download.
+is_render = os.getenv("RENDER") == "1"
+if is_render:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_TOKEN"] = ""
+    os.environ["HF_HOME"] = "/opt/render/project/src/.hf_cache"
+else:
+    # Local dev: use local cache dir
+    os.environ["HF_HOME"] = str(Path(__file__).parent / ".hf_cache")
 
 import json
 import tempfile
@@ -22,7 +29,6 @@ import shutil
 import uuid
 import asyncio
 import logging
-from pathlib import Path
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field
 from enum import Enum
@@ -109,7 +115,8 @@ async def broadcast_progress(job_id: str):
                 "filename": item.filename,
                 "status": item.status.value,
                 "progress": item.progress,
-                "error": item.error
+                "error": item.error,
+                "result": item.result if item.status == ItemStatus.DONE else None
             }
             for item in job.items
         ]
@@ -127,6 +134,7 @@ async def broadcast_progress(job_id: str):
 
 # ─── Load Mirage model once at startup ───────────────────────────────────
 vision = None
+executor = None
 
 def get_vision():
     global vision
@@ -137,6 +145,21 @@ def get_vision():
         vision = cactus.Mirage(weights=str(MODEL_PATH))
         logger.info("Mirage model loaded successfully")
     return vision
+
+def get_executor():
+    global executor
+    if executor is None:
+        from concurrent.futures import ThreadPoolExecutor
+        executor = ThreadPoolExecutor(max_workers=1)
+    return executor
+
+async def run_mirage_in_thread(mirage, tmp_path, options, language):
+    """Run Mirage inference in thread pool to avoid blocking event loop."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        get_executor(),
+        lambda: mirage.describe(tmp_path, options=options if options else None, language=language)
+    )
 
 # ─── FastAPI app ─────────────────────────────────────────────────────────
 app = FastAPI(
@@ -301,8 +324,11 @@ async def create_job(
                 os.unlink(tmp_path)
             raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
     
-    # Create job
-    job_id = str(uuid.uuid4())[:8]
+    # Create job - use first frontend upload ID as job_id if provided
+    if frontend_ids and len(frontend_ids) > 0:
+        job_id = frontend_ids[0]
+    else:
+        job_id = str(uuid.uuid4())[:8]
     job = Job(id=job_id, total=len(files))
     
     # Build options
@@ -365,7 +391,8 @@ async def get_job_status(job_id: str):
                 "filename": item.filename,
                 "status": item.status.value,
                 "progress": item.progress,
-                "error": item.error
+                "error": item.error,
+                "result": item.result if item.status == ItemStatus.DONE else None
             }
             for item in job.items
         ],
@@ -400,7 +427,8 @@ async def websocket_progress(websocket: WebSocket, job_id: str):
                     "filename": item.filename,
                     "status": item.status.value,
                     "progress": item.progress,
-                    "error": item.error
+                    "error": item.error,
+                    "result": item.result if item.status == ItemStatus.DONE else None
                 }
                 for item in job.items
             ]
@@ -408,8 +436,14 @@ async def websocket_progress(websocket: WebSocket, job_id: str):
     
     try:
         while True:
-            # Keep connection alive, wait for client messages (if any)
-            await websocket.receive_text()
+            # Handle ping/pong for heartbeat
+            data = await websocket.receive_text()
+            try:
+                msg = json.loads(data)
+                if msg.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
+            except:
+                pass  # Ignore invalid messages
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected for job {job_id}")
         if job_id in websocket_connections:
@@ -442,7 +476,7 @@ async def process_job(job_id: str, files: List[tuple], options: Dict, language: 
             await broadcast_progress(job_id)
             
             logger.info(f"Job {job_id} | Item {item.id} | Running Mirage inference")
-            result = mirage.describe(tmp_path, options=options if options else None, language=language)
+            result = await run_mirage_in_thread(mirage, tmp_path, options, language)
             item.progress = 80
             await broadcast_progress(job_id)
             
@@ -461,6 +495,7 @@ async def process_job(job_id: str, files: List[tuple], options: Dict, language: 
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
         
+        # Broadcast with result when done
         await broadcast_progress(job_id)
     
     job.status = JobStatus.COMPLETED

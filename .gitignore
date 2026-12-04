@@ -3,6 +3,7 @@ Model/
 __pycache__/
 *.pyc
 .cache/
+.hf_cache/
 *.png
 *.jpg
 *.jpeg
