@@ -16,11 +16,19 @@ import tempfile
 import shutil
 import uuid
 import asyncio
+import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S"
+)
+logger = logging.getLogger(__name__)
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Form, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -120,7 +128,9 @@ def get_vision():
     if vision is None:
         if not MODEL_PATH.exists():
             raise RuntimeError(f"Model not found at {MODEL_PATH}")
+        logger.info(f"Loading Mirage model from {MODEL_PATH}")
         vision = cactus.Mirage(weights=str(MODEL_PATH))
+        logger.info("Mirage model loaded successfully")
     return vision
 
 # ─── FastAPI app ─────────────────────────────────────────────────────────
@@ -245,6 +255,7 @@ async def create_job(
     """
     Create a new batch OCR job. Returns job_id for tracking.
     """
+    logger.info(f"POST /jobs | {len(files)} files")
     if len(files) > MAX_BATCH_SIZE:
         raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
     
@@ -321,6 +332,7 @@ async def create_job(
     
     # Start processing in background with pre-saved temp files
     asyncio.create_task(process_job(job_id, temp_files, options, language))
+    logger.info(f"Created job {job_id} with {len(temp_files)} items")
     
     return {
         "job_id": job_id,
@@ -361,6 +373,7 @@ async def get_job_status(job_id: str):
 async def websocket_progress(websocket: WebSocket, job_id: str):
     """WebSocket for real-time progress updates."""
     await websocket.accept()
+    logger.info(f"WebSocket connected for job {job_id}")
     
     if job_id not in websocket_connections:
         websocket_connections[job_id] = []
@@ -393,37 +406,37 @@ async def websocket_progress(websocket: WebSocket, job_id: str):
             # Keep connection alive, wait for client messages (if any)
             await websocket.receive_text()
     except WebSocketDisconnect:
+        logger.info(f"WebSocket disconnected for job {job_id}")
         if job_id in websocket_connections:
             websocket_connections[job_id].remove(websocket)
             if not websocket_connections[job_id]:
                 del websocket_connections[job_id]
 
-async def process_job(job_id: str, files: List[UploadFile], options: Dict, language: Optional[str]):
+async def process_job(job_id: str, files: List[tuple], options: Dict, language: Optional[str]):
     """Background task to process a job."""
     job = jobs.get(job_id)
     if not job:
         return
     
+    logger.info(f"Job {job_id} started: {job.total} images")
     job.status = JobStatus.PROCESSING
     job.started_at = datetime.now()
     await broadcast_progress(job_id)
     
     mirage = get_vision()
     
-    for idx, (file, item) in enumerate(zip(files, job.items)):
+    for idx, ((filename, tmp_path), item) in enumerate(zip(files, job.items)):
+        logger.info(f"Job {job_id} | Item {item.id} ({filename}) | Processing {idx+1}/{job.total}")
         item.status = ItemStatus.PROCESSING
         item.progress = 10
         job.status = JobStatus.PROCESSING
         await broadcast_progress(job_id)
         
-        tmp_path = None
         try:
-            # Save temp file
-            tmp_path = save_temp_image(file)
             item.progress = 30
             await broadcast_progress(job_id)
             
-            # Run Mirage
+            logger.info(f"Job {job_id} | Item {item.id} | Running Mirage inference")
             result = mirage.describe(tmp_path, options=options if options else None, language=language)
             item.progress = 80
             await broadcast_progress(job_id)
@@ -432,11 +445,13 @@ async def process_job(job_id: str, files: List[UploadFile], options: Dict, langu
             item.status = ItemStatus.DONE
             item.progress = 100
             job.completed += 1
+            logger.info(f"Job {job_id} | Item {item.id} | Completed successfully")
             
         except Exception as e:
             item.status = ItemStatus.ERROR
             item.error = str(e)
             job.failed += 1
+            logger.error(f"Job {job_id} | Item {item.id} | Failed: {e}")
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -445,6 +460,7 @@ async def process_job(job_id: str, files: List[UploadFile], options: Dict, langu
     
     job.status = JobStatus.COMPLETED
     job.completed_at = datetime.now()
+    logger.info(f"Job {job_id} finished: {job.completed} completed, {job.failed} failed")
     await broadcast_progress(job_id)
 
 # ─── Original endpoints (kept for compatibility) ─────────────────────────
@@ -462,6 +478,7 @@ async def predict(
     max_tokens: Optional[int] = Form(default=None),
     language: Optional[str] = Form(default=None)
 ):
+    logger.info(f"POST /predict | file={file.filename}")
     validate_file(file)
     tmp_path = save_temp_image(file)
     
@@ -485,9 +502,12 @@ async def predict(
     
     try:
         mirage = get_vision()
+        logger.info(f"Running Mirage inference for {file.filename}")
         result = mirage.describe(tmp_path, options=options if options else None, language=language)
+        logger.info(f"Completed /predict for {file.filename}")
         return {"filename": file.filename, "result": result}
     except Exception as e:
+        logger.error(f"/predict failed for {file.filename}: {e}")
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
     finally:
         if os.path.exists(tmp_path):
@@ -506,6 +526,7 @@ async def predict_batch(
     max_tokens: Optional[int] = Form(default=None),
     language: Optional[str] = Form(default=None)
 ):
+    logger.info(f"POST /predict-batch | {len(files)} files")
     if len(files) > MAX_BATCH_SIZE:
         raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
     
@@ -533,14 +554,18 @@ async def predict_batch(
         tmp_path = save_temp_image(file)
         try:
             mirage = get_vision()
+            logger.info(f"Batch processing {file.filename}")
             result = mirage.describe(tmp_path, options=options if options else None, language=language)
             results.append({"filename": file.filename, "result": result, "error": None})
+            logger.info(f"Completed {file.filename}")
         except Exception as e:
+            logger.error(f"Batch failed for {file.filename}: {e}")
             results.append({"filename": file.filename, "result": None, "error": str(e)})
         finally:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
     
+    logger.info(f"/predict-batch completed: {len(results)} results")
     return {"results": results}
 
 @app.post("/extract")
@@ -548,6 +573,7 @@ async def extract(
     file: UploadFile = File(...),
     form: str = Form(default=json.dumps(DEFAULT_FORM_SCHEMA))
 ):
+    logger.info(f"POST /extract | file={file.filename}")
     validate_file(file)
     
     try:
@@ -569,9 +595,12 @@ async def extract(
     tmp_path = save_temp_image(file)
     try:
         mirage = get_vision()
+        logger.info(f"Running Mirage extract for {file.filename}")
         result = mirage.extract(tmp_path, form_schema)
+        logger.info(f"Completed /extract for {file.filename}")
         return {"filename": file.filename, "form": result.get("form", {}), "reasoning": result.get("reasoning", "")}
     except Exception as e:
+        logger.error(f"/extract failed for {file.filename}: {e}")
         raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
     finally:
         if os.path.exists(tmp_path):
