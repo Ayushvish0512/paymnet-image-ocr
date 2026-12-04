@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 .cache/
 .hf_cache/
+.jobs.json
 *.png
 *.jpg
 *.jpeg

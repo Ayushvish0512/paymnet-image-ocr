@@ -54,43 +54,13 @@ ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 MAX_BATCH_SIZE = 10
 
-# ─── Job Tracking ────────────────────────────────────────────────────────
-class JobStatus(str, Enum):
-    PENDING = "pending"
-    QUEUED = "queued"
-    PROCESSING = "processing"
-    COMPLETED = "completed"
-    FAILED = "failed"
+# ─── Job Tracking (model + JSON persistence live in job_store) ───────────
+from job_store import (
+    Job, JobItem, JobStatus, ItemStatus,
+    jobs, save_jobs, load_jobs, purge_old_jobs, JOB_TTL_HOURS,
+)
 
-class ItemStatus(str, Enum):
-    QUEUED = "queued"
-    PROCESSING = "processing"
-    DONE = "done"
-    ERROR = "error"
-
-@dataclass
-class JobItem:
-    id: str
-    filename: str
-    status: ItemStatus = ItemStatus.QUEUED
-    progress: int = 0
-    result: Optional[Dict] = None
-    error: Optional[str] = None
-
-@dataclass
-class Job:
-    id: str
-    status: JobStatus = JobStatus.PENDING
-    items: List[JobItem] = field(default_factory=list)
-    created_at: datetime = field(default_factory=datetime.now)
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    total: int = 0
-    completed: int = 0
-    failed: int = 0
-
-# In-memory job store (for V1 - no persistence)
-jobs: Dict[str, Job] = {}
+# WebSocket connections are runtime-only (not persisted).
 websocket_connections: Dict[str, List[WebSocket]] = {}
 
 async def broadcast_progress(job_id: str):
@@ -175,6 +145,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+async def _start_purge_loop():
+    """Periodically purge jobs older than JOB_TTL_HOURS so long-lived
+    processes (no restart) also clean up .jobs.json."""
+    async def _loop():
+        while True:
+            await asyncio.sleep(3600)  # hourly
+            try:
+                purge_old_jobs()
+            except Exception as e:
+                logger.error(f"periodic purge failed: {e}")
+    asyncio.create_task(_loop())
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
 import io
@@ -350,9 +334,11 @@ async def create_job(
     if max_tokens is not None:
         options["max_tokens"] = max_tokens
     
-    # Create job items - use frontend upload IDs if provided
+    # Create job items - use frontend upload IDs if provided.
+    # frontend_ids layout is [batchId, uploadId0, uploadId1, ...]; item idx maps
+    # to frontend_ids[idx + 1] so ids line up with the frontend's backendItemId.
     for idx, (filename, _) in enumerate(temp_files):
-        item_id = frontend_ids[idx] if idx < len(frontend_ids) else str(uuid.uuid4())[:8]
+        item_id = frontend_ids[idx + 1] if (idx + 1) < len(frontend_ids) else str(uuid.uuid4())[:8]
         item = JobItem(
             id=item_id,
             filename=filename
@@ -360,6 +346,8 @@ async def create_job(
         job.items.append(item)
     
     jobs[job_id] = job
+    save_jobs()
+    purge_old_jobs()
     
     # Start processing in background with pre-saved temp files
     asyncio.create_task(process_job(job_id, temp_files, options, language))
@@ -497,11 +485,14 @@ async def process_job(job_id: str, files: List[tuple], options: Dict, language: 
         
         # Broadcast with result when done
         await broadcast_progress(job_id)
+        save_jobs()
     
     job.status = JobStatus.COMPLETED
     job.completed_at = datetime.now()
     logger.info(f"Job {job_id} finished: {job.completed} completed, {job.failed} failed")
     await broadcast_progress(job_id)
+    save_jobs()
+    purge_old_jobs()
 
 # ─── Original endpoints (kept for compatibility) ─────────────────────────
 
