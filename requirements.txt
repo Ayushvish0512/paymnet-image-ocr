@@ -3,3 +3,4 @@ fastapi==0.165.0
 pillow==13.0.0
 python-multipart==0.0.34
 uvicorn==0.55.0
+gdown==5.2.0
