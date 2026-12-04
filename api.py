@@ -10,7 +10,11 @@ Endpoints:
 - WS /ws/{job_id} - WebSocket for real-time progress
 - GET /health - Health check
 """
+# Disable Hugging Face Hub completely - must be set before importing cactus
 import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["HF_TOKEN"] = ""
+
 import json
 import tempfile
 import shutil

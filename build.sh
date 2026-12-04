@@ -3,6 +3,10 @@
 
 set -e
 
+# Disable Hugging Face Hub completely
+export HF_HUB_OFFLINE=1
+export HF_TOKEN=""
+
 echo "Installing Python dependencies..."
 pip install -r requirements.txt
 
