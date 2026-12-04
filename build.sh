@@ -1,11 +1,10 @@
 #!/bin/bash
-# Build script for Render - downloads model and installs dependencies
+# Build script for Render - downloads model and cactus runtime, installs dependencies
 
 set -e
 
-# Disable Hugging Face Hub completely
-export HF_HUB_OFFLINE=1
-export HF_TOKEN=""
+# Disable Hugging Face Hub for our model, but allow cactus runtime download at build time
+export HF_HUB_OFFLINE=0
 
 echo "Installing Python dependencies..."
 pip install -r requirements.txt
@@ -21,19 +20,30 @@ if [ -z "$FILE_ID" ]; then
     exit 1
 fi
 
-MODEL_URL="https://drive.google.com/uc?export=download&id=$FILE_ID"
-MODEL_PATH="$MODEL_DIR/mirage.cact"
-
 # Download with gdown (handles Google Drive redirects automatically)
 echo "Downloading model with gdown..."
-gdown "$FILE_ID" -O "$MODEL_PATH"
+gdown "$FILE_ID" -O "$MODEL_DIR/mirage.cact"
 
 # Verify model downloaded
-if [ -f "$MODEL_PATH" ] && [ $(stat -c%s "$MODEL_PATH") -gt 1000000 ]; then
-    echo "Model downloaded successfully: $(ls -lh "$MODEL_PATH" | awk '{print $5}')"
+if [ -f "$MODEL_DIR/mirage.cact" ] && [ $(stat -c%s "$MODEL_DIR/mirage.cact") -gt 1000000 ]; then
+    echo "Model downloaded successfully: $(ls -lh "$MODEL_DIR/mirage.cact" | awk '{print $5}')"
 else
     echo "ERROR: Model download failed or file too small"
     exit 1
 fi
+
+echo "Pre-fetching cactus runtime library..."
+# Pre-download cactus runtime so it's cached and doesn't need HF at runtime
+python -c "
+import os
+os.environ['HF_HUB_OFFLINE'] = '0'
+from cactus.agent.fetch import fetch_library
+path = fetch_library()
+print(f'Cactus runtime cached at: {path}')
+"
+
+# Now disable HF for runtime
+export HF_HUB_OFFLINE=1
+export HF_TOKEN=""
 
 echo "Build complete!"
