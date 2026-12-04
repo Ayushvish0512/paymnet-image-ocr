@@ -3,7 +3,8 @@
 
 set -e
 
-# Disable Hugging Face Hub for our model, but allow cactus runtime download at build time
+# Set HF cache to project directory so it persists between build and deploy
+export HF_HOME="/opt/render/project/src/.hf_cache"
 export HF_HUB_OFFLINE=0
 
 echo "Installing Python dependencies..."
@@ -37,10 +38,19 @@ echo "Pre-fetching cactus runtime library..."
 python -c "
 import os
 os.environ['HF_HUB_OFFLINE'] = '0'
+os.environ['HF_HOME'] = '/opt/render/project/src/.hf_cache'
 from cactus.agent.fetch import fetch_library
 path = fetch_library()
 print(f'Cactus runtime cached at: {path}')
 "
+
+# Verify the cached library exists
+CACHED_LIB="/opt/render/project/src/.hf_cache/hub/models--Cactus-Compute--cactus/snapshots/*/libcactus.so"
+if ls $CACHED_LIB 1> /dev/null 2>&1; then
+    echo "Cactus runtime verified in persistent cache"
+else
+    echo "WARNING: Could not verify cached library"
+fi
 
 # Now disable HF for runtime
 export HF_HUB_OFFLINE=1

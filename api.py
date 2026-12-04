@@ -14,6 +14,7 @@ Endpoints:
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_TOKEN"] = ""
+os.environ["HF_HOME"] = "/opt/render/project/src/.hf_cache"
 
 import json
 import tempfile
