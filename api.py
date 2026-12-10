@@ -55,10 +55,10 @@ import cactus
 
 # ─── MongoDB Repositories ──────────────────────────────────────────────────
 from mongo_db import (
-    get_db, get_user_repo, get_credits_repo, get_ocr_repo,
+    get_db, get_user_repo, get_credits_repo, get_ocr_repo, get_session_repo,
     init_mongo, close_mongo, mongo_lifespan,
 )
-from mongo_schema import User, Credits, OcrJob, OcrItem
+from mongo_schema import User, Credits, OcrJob, OcrItem, generate_userid
 
 # ─── Config ──────────────────────────────────────────────────────────────
 MODEL_PATH = Path(__file__).parent / "Model" / "mirage.cact"
@@ -157,7 +157,12 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:8080",
+        "http://172.19.144.1:8080",
+        "https://paymnet-image-ocr.netlify.app",
+        "https://paymnet-image-ocr.com",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -296,16 +301,13 @@ async def health():
     }
 
 
-# ─── Auth Endpoints ──────────────────────────────────────────────────────────
+# ─── Auth Endpoints (Session-based) ────────────────────────────────────────────
 from passlib.context import CryptContext
-import jwt
-from datetime import timedelta, timezone
+from datetime import timedelta
+from fastapi import Cookie, Response, Request
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-# Use a longer secret (32+ chars) to avoid HMAC key length warning
-JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-in-production-must-be-32-chars-minimum")
-JWT_ALGORITHM = "HS256"
-JWT_EXPIRE_HOURS = 24 * 30  # 30 days
+SESSION_COOKIE_NAME = "session_id"
 
 def hash_password(password: str) -> str:
     return pwd_context.hash(password)
@@ -313,37 +315,36 @@ def hash_password(password: str) -> str:
 def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
-def create_token(userid: str) -> str:
-    payload = {"sub": userid, "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS)}
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
-
-async def get_current_user(authorization: str = Header(None)) -> User:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = authorization.split(" ")[1]
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        userid = payload.get("sub")
-        if not userid:
-            raise HTTPException(status_code=401, detail="Invalid token")
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+async def get_current_user(
+    request: Request,
+    session_id: str = Cookie(None, alias=SESSION_COOKIE_NAME)
+) -> User:
+    """Get current user from session cookie."""
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
     
-    user = await get_user_repo().get_by_userid(userid)
+    session = await get_session_repo().get_valid(session_id)
+    if not session:
+        raise HTTPException(status_code=401, detail="Session expired or invalid")
+    
+    # Refresh session expiry on activity
+    await get_session_repo().refresh(session_id)
+    
+    user = await get_user_repo().get_by_userid(session.userid)
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found or inactive")
     return user
 
 
-@app.post("/auth/register", response_model=TokenResponse)
-async def register(req: RegisterRequest):
+@app.post("/auth/register", response_model=UserResponse)
+async def register(req: RegisterRequest, response: Response):
     # Check if email exists
     existing = await get_user_repo().get_by_email(req.email)
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
     
     # Create user
-    userid = f"usr_{uuid.uuid4().hex[:10]}"
+    userid = generate_userid()
     user = User(
         userid=userid,
         email=req.email,
@@ -355,24 +356,37 @@ async def register(req: RegisterRequest):
     # Create default credits (10 free)
     await get_credits_repo().add_credits(userid, 10, "Welcome bonus", "signup")
     
-    token = create_token(userid)
+    # Create session
+    session = await get_session_repo().create(
+        userid, 
+        user_agent=request.headers.get("user-agent"),
+        ip=request.client.host if request.client else None
+    )
+    
+    # Set session cookie
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session.session_id,
+        httponly=True,
+        secure=is_render,  # Only require HTTPS in production (Render)
+        samesite="lax",
+        max_age=30 * 60,  # 30 minutes
+        path="/"
+    )
+    
     return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user": {
-            "userid": user.userid,
-            "email": user.email,
-            "full_name": user.full_name,
-            "role": user.role,
-            "is_active": user.is_active,
-            "is_verified": user.is_verified,
-            "created_at": user.created_at.isoformat(),
-        }
+        "userid": user.userid,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role,
+        "is_active": user.is_active,
+        "is_verified": user.is_verified,
+        "created_at": user.created_at.isoformat(),
     }
 
 
-@app.post("/auth/login", response_model=TokenResponse)
-async def login(req: LoginRequest):
+@app.post("/auth/login", response_model=UserResponse)
+async def login(req: LoginRequest, response: Response, request: Request):
     user = await get_user_repo().get_by_email(req.email)
     if not user or not verify_password(req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
@@ -381,20 +395,41 @@ async def login(req: LoginRequest):
     
     await get_user_repo().update_login(user.userid)
     
-    token = create_token(user.userid)
+    # Create session
+    session = await get_session_repo().create(
+        user.userid,
+        user_agent=request.headers.get("user-agent"),
+        ip=request.client.host if request.client else None
+    )
+    
+    # Set session cookie
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session.session_id,
+        httponly=True,
+        secure=is_render,  # Only require HTTPS in production (Render)
+        samesite="lax",
+        max_age=30 * 60,
+        path="/"
+    )
+    
     return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user": {
-            "userid": user.userid,
-            "email": user.email,
-            "full_name": user.full_name,
-            "role": user.role,
-            "is_active": user.is_active,
-            "is_verified": user.is_verified,
-            "created_at": user.created_at.isoformat(),
-        }
+        "userid": user.userid,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role,
+        "is_active": user.is_active,
+        "is_verified": user.is_verified,
+        "created_at": user.created_at.isoformat(),
     }
+
+
+@app.post("/auth/logout")
+async def logout(response: Response, session_id: str = Cookie(None, alias=SESSION_COOKIE_NAME)):
+    if session_id:
+        await get_session_repo().delete(session_id)
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, secure=is_render, samesite="lax")
+    return {"message": "Logged out successfully"}
 
 
 @app.get("/auth/me", response_model=UserResponse)
@@ -435,12 +470,19 @@ async def create_job(
     max_text_lines: Optional[int] = Form(default=None),
     max_tokens: Optional[int] = Form(default=None),
     language: Optional[str] = Form(default=None),
-    upload_ids: Optional[str] = Form(default=None)  # JSON array of frontend upload IDs
+    upload_ids: Optional[str] = Form(default=None),  # JSON array of frontend upload IDs
+    current_user: User = Depends(get_current_user),
 ):
     """
     Create a new batch OCR job. Returns job_id for tracking.
+    Deducts 1 credit per image from user's balance.
     """
-    logger.info(f"POST /jobs | {len(files)} files")
+    # Check credits before creating job
+    credits = await get_credits_repo().get_or_create(current_user.userid)
+    if credits.current_balance < len(files):
+        raise HTTPException(status_code=402, detail=f"Insufficient credits. Need {len(files)}, have {credits.current_balance}")
+    
+    logger.info(f"POST /jobs | {len(files)} files | user={current_user.userid}")
     if len(files) > MAX_BATCH_SIZE:
         raise HTTPException(status_code=400, detail=f"Max {MAX_BATCH_SIZE} images per batch")
     
@@ -523,8 +565,8 @@ async def create_job(
     purge_old_jobs()
     
     # Start processing in background with pre-saved temp files
-    asyncio.create_task(process_job(job_id, temp_files, options, language))
-    logger.info(f"Created job {job_id} with {len(temp_files)} items")
+    asyncio.create_task(process_job(job_id, temp_files, options, language, current_user.userid))
+    logger.info(f"Created job {job_id} with {len(temp_files)} items for user {current_user.userid}")
     
     return {
         "job_id": job_id,
@@ -533,11 +575,14 @@ async def create_job(
     }
 
 @app.get("/jobs/{job_id}", response_model=JobStatusResponse)
-async def get_job_status(job_id: str):
+async def get_job_status(job_id: str, current_user: User = Depends(get_current_user)):
     """Get job status and progress."""
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    
+    # TODO: Add job ownership check when jobs are persisted to MongoDB
+    # For now, allow any authenticated user to view (in-memory only)
     
     return {
         "job_id": job.id,
@@ -614,7 +659,7 @@ async def websocket_progress(websocket: WebSocket, job_id: str):
             if not websocket_connections[job_id]:
                 del websocket_connections[job_id]
 
-async def process_job(job_id: str, files: List[tuple], options: Dict, language: Optional[str]):
+async def process_job(job_id: str, files: List[tuple], options: Dict, language: Optional[str], userid: str):
     """Background task to process a job."""
     job = jobs.get(job_id)
     if not job:
@@ -624,6 +669,23 @@ async def process_job(job_id: str, files: List[tuple], options: Dict, language: 
     job.status = JobStatus.PROCESSING
     job.started_at = datetime.now()
     await broadcast_progress(job_id)
+    
+    # Deduct credits at start of processing (1 per image)
+    try:
+        await get_credits_repo().add_credits(
+            userid, 
+            -job.total, 
+            f"OCR processing: {job.total} image(s)", 
+            job_id
+        )
+        logger.info(f"Deducted {job.total} credits from user {userid} for job {job_id}")
+    except ValueError as e:
+        logger.error(f"Failed to deduct credits for job {job_id}: {e}")
+        job.status = JobStatus.FAILED
+        job.error = "Insufficient credits"
+        await broadcast_progress(job_id)
+        save_jobs()
+        return
     
     mirage = get_vision()
     
