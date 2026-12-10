@@ -245,6 +245,32 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     active_jobs: int
 
+
+# ─── Auth Models ────────────────────────────────────────────────────────────
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: Dict
+
+class UserResponse(BaseModel):
+    userid: str
+    email: str
+    full_name: str
+    role: str
+    is_active: bool
+    is_verified: bool
+    created_at: str
+
+
 # ─── Endpoints ───────────────────────────────────────────────────────────
 
 @app.get("/health", response_model=HealthResponse)
@@ -256,8 +282,121 @@ async def health():
         "active_jobs": len([j for j in jobs.values() if j.status in (JobStatus.QUEUED, JobStatus.PROCESSING)])
     }
 
-@app.post("/jobs", response_model=JobCreateResponse)
-async def create_job(
+
+# ─── Auth Endpoints ──────────────────────────────────────────────────────────
+from passlib.context import CryptContext
+import jwt
+from datetime import timedelta
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_HOURS = 24 * 30  # 30 days
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+def create_token(userid: str) -> str:
+    payload = {"sub": userid, "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRE_HOURS)}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+async def get_current_user(authorization: str = Header(None)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ")[1]
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        userid = payload.get("sub")
+        if not userid:
+            raise HTTPException(status_code=401, detail="Invalid token")
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    user = await get_user_repo().get_by_userid(userid)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+    return user
+
+
+@app.post("/auth/register", response_model=TokenResponse)
+async def register(req: RegisterRequest):
+    # Check if email exists
+    existing = await get_user_repo().get_by_email(req.email)
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create user
+    userid = f"usr_{uuid.uuid4().hex[:10]}"
+    user = User(
+        userid=userid,
+        email=req.email,
+        password_hash=hash_password(req.password),
+        full_name=req.full_name,
+    )
+    await get_user_repo().create(user)
+    
+    # Create default credits (10 free)
+    await get_credits_repo().add_credits(userid, 10, "Welcome bonus", "signup")
+    
+    token = create_token(userid)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "userid": user.userid,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": user.role,
+            "is_active": user.is_active,
+            "is_verified": user.is_verified,
+            "created_at": user.created_at.isoformat(),
+        }
+    }
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(req: LoginRequest):
+    user = await get_user_repo().get_by_email(req.email)
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account disabled")
+    
+    await get_user_repo().update_login(user.userid)
+    
+    token = create_token(user.userid)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "userid": user.userid,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": user.role,
+            "is_active": user.is_active,
+            "is_verified": user.is_verified,
+            "created_at": user.created_at.isoformat(),
+        }
+    }
+
+
+@app.get("/auth/me", response_model=UserResponse)
+async def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "userid": current_user.userid,
+        "email": current_user.email,
+        "full_name": current_user.full_name,
+        "role": current_user.role,
+        "is_active": current_user.is_active,
+        "is_verified": current_user.is_verified,
+        "created_at": current_user.created_at.isoformat(),
+    }
+
+
+# ─── Job Endpoints (Protected) ───────────────────────────────────────────────
     files: List[UploadFile] = File(...),
     sections: Optional[str] = Form(default=None),
     fields: Optional[str] = Form(default=None),
