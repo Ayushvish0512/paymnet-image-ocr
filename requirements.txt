@@ -7,3 +7,6 @@ websockets==15.0.1
 gdown==5.2.0
 motor==3.5.0
 pymongo==4.8.0
+passlib[bcrypt]==1.7.4
+pyjwt==2.8.0
+python-dotenv==1.0.0

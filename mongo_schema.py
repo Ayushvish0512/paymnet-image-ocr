@@ -1,14 +1,15 @@
 """
 MongoDB Schema for Payment OCR Application
 Database: Paytem_ocr
-Collections: users, credits, ocr_details
+Collections: users, credits, ocr_details, sessions
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from enum import Enum
 import json
+import secrets
 
 
 # =============================================================================
@@ -138,6 +139,41 @@ class OcrJob:
             {"keys": [("job_id", 1)], "unique": True},
             {"keys": [("userid", 1), ("status", 1)]},
         ]
+
+
+# =============================================================================
+# COLLECTION: sessions
+# Primary Key: session_id (string, unique)
+# TTL Index: expires_at (auto-delete after 30 min inactivity)
+# =============================================================================
+@dataclass
+class Session:
+    """User session for cookie-based auth"""
+    session_id: str                    # Primary key (unique) - e.g., "ses_abc123"
+    userid: str                        # FK to users.userid
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    expires_at: datetime = field(default_factory=lambda: datetime.utcnow() + timedelta(minutes=30))
+    user_agent: Optional[str] = None
+    ip: Optional[str] = None
+    
+    @classmethod
+    def indexes(cls) -> List[Dict]:
+        return [
+            {"keys": [("session_id", 1)], "unique": True},
+            {"keys": [("userid", 1)]},
+            # TTL index - MongoDB auto-deletes when expires_at < now
+            {"keys": [("expires_at", 1)], "expireAfterSeconds": 0},
+        ]
+
+
+def generate_session_id() -> str:
+    """Generate a cryptographically secure session ID"""
+    return f"ses_{secrets.token_urlsafe(24)}"
+
+
+def generate_userid() -> str:
+    """Generate a user ID"""
+    return f"usr_{secrets.token_urlsafe(12)}"
 
 
 # =============================================================================
@@ -283,6 +319,28 @@ def doc_to_ocr_job(d: Dict) -> OcrJob:
     )
 
 
+def session_to_doc(s: Session) -> Dict:
+    return {
+        "session_id": s.session_id,
+        "userid": s.userid,
+        "created_at": s.created_at,
+        "expires_at": s.expires_at,
+        "user_agent": s.user_agent,
+        "ip": s.ip,
+    }
+
+
+def doc_to_session(d: Dict) -> Session:
+    return Session(
+        session_id=d["session_id"],
+        userid=d["userid"],
+        created_at=d.get("created_at", datetime.utcnow()),
+        expires_at=d.get("expires_at", datetime.utcnow() + timedelta(minutes=30)),
+        user_agent=d.get("user_agent"),
+        ip=d.get("ip"),
+    )
+
+
 # =============================================================================
 # COLLECTION NAMES & DB NAME
 # =============================================================================
@@ -290,6 +348,7 @@ DB_NAME = "Paytem_ocr"
 COL_USERS = "users"
 COL_CREDITS = "credits"
 COL_OCR = "ocr_details"
+COL_SESSIONS = "sessions"
 
 
 # =============================================================================
@@ -309,7 +368,12 @@ async def ensure_indexes(db) -> None:
     await db[COL_OCR].create_index("job_id", unique=True)
     await db[COL_OCR].create_index([("userid", 1), ("status", 1)])
     
-    print("✓ MongoDB indexes ensured")
+    # sessions (TTL index on expires_at)
+    await db[COL_SESSIONS].create_index("session_id", unique=True)
+    await db[COL_SESSIONS].create_index("userid")
+    await db[COL_SESSIONS].create_index("expires_at", expireAfterSeconds=0)
+    
+    print("[OK] MongoDB indexes ensured")
 
 
 # =============================================================================

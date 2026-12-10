@@ -13,6 +13,11 @@ Endpoints:
 # Disable Hugging Face Hub in production only - must be set before importing cactus
 import os
 from pathlib import Path
+from dotenv import load_dotenv
+
+# Load .env file for local development
+load_dotenv()
+
 # On Render, RENDER=1 is set automatically. Locally allow HF for runtime download.
 is_render = os.getenv("RENDER") == "1"
 if is_render:
@@ -41,12 +46,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, UploadFile, HTTPException, Form, WebSocket, WebSocketDisconnect, Header, Depends
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image
 import cactus
+
+# ─── MongoDB Repositories ──────────────────────────────────────────────────
+from mongo_db import (
+    get_db, get_user_repo, get_credits_repo, get_ocr_repo,
+    init_mongo, close_mongo, mongo_lifespan,
+)
+from mongo_schema import User, Credits, OcrJob, OcrItem
 
 # ─── Config ──────────────────────────────────────────────────────────────
 MODEL_PATH = Path(__file__).parent / "Model" / "mirage.cact"
@@ -139,7 +151,8 @@ async def run_mirage_in_thread(mirage, tmp_path, options, language):
 app = FastAPI(
     title="Mirage Vision OCR API",
     description="Payment receipt OCR using Mirage Vision (cactus.Mirage)",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=mongo_lifespan,
 )
 
 app.add_middleware(
@@ -286,10 +299,11 @@ async def health():
 # ─── Auth Endpoints ──────────────────────────────────────────────────────────
 from passlib.context import CryptContext
 import jwt
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-in-production")
+# Use a longer secret (32+ chars) to avoid HMAC key length warning
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-in-production-must-be-32-chars-minimum")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24 * 30  # 30 days
 
@@ -300,7 +314,7 @@ def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
 def create_token(userid: str) -> str:
-    payload = {"sub": userid, "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRE_HOURS)}
+    payload = {"sub": userid, "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS)}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 async def get_current_user(authorization: str = Header(None)) -> User:
@@ -396,7 +410,21 @@ async def get_me(current_user: User = Depends(get_current_user)):
     }
 
 
+@app.get("/credits/me")
+async def get_my_credits(current_user: User = Depends(get_current_user)):
+    credits = await get_credits_repo().get_or_create(current_user.userid)
+    return {
+        "current_balance": credits.current_balance,
+        "total_purchased": credits.total_purchased,
+        "total_used": credits.total_used,
+        "tier": credits.tier.value,
+    }
+
+
 # ─── Job Endpoints (Protected) ───────────────────────────────────────────────
+
+@app.post("/jobs", response_model=JobCreateResponse)
+async def create_job(
     files: List[UploadFile] = File(...),
     sections: Optional[str] = Form(default=None),
     fields: Optional[str] = Form(default=None),

@@ -6,18 +6,24 @@ import os
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mongo_schema import (
-    DB_NAME, COL_USERS, COL_CREDITS, COL_OCR,
+    DB_NAME, COL_USERS, COL_CREDITS, COL_OCR, COL_SESSIONS,
     User, Credits, CreditTransaction, CreditTier,
     OcrJob, OcrItem, OcrJobStatus, OcrItemStatus,
+    Session,
     user_to_doc, doc_to_user,
     credits_to_doc, doc_to_credits,
     ocr_job_to_doc, doc_to_ocr_job,
+    session_to_doc, doc_to_session,
+    generate_session_id, generate_userid,
     ensure_indexes,
 )
 
@@ -233,6 +239,51 @@ class OcrRepository:
         return result.modified_count > 0
 
 
+class SessionRepository:
+    def __init__(self, db: AsyncIOMotorDatabase):
+        self.col = db[COL_SESSIONS]
+    
+    async def create(self, userid: str, user_agent: str = None, ip: str = None) -> Session:
+        session = Session(
+            session_id=generate_session_id(),
+            userid=userid,
+            user_agent=user_agent,
+            ip=ip,
+        )
+        await self.col.insert_one(session_to_doc(session))
+        return session
+    
+    async def get(self, session_id: str) -> Optional[Session]:
+        doc = await self.col.find_one({"session_id": session_id})
+        return doc_to_session(doc) if doc else None
+    
+    async def get_valid(self, session_id: str) -> Optional[Session]:
+        """Get session only if not expired"""
+        doc = await self.col.find_one({
+            "session_id": session_id,
+            "expires_at": {"$gt": datetime.utcnow()}
+        })
+        return doc_to_session(doc) if doc else None
+    
+    async def refresh(self, session_id: str) -> Optional[Session]:
+        """Extend session expiry by 30 minutes"""
+        new_expires = datetime.utcnow() + timedelta(minutes=30)
+        result = await self.col.find_one_and_update(
+            {"session_id": session_id, "expires_at": {"$gt": datetime.utcnow()}},
+            {"$set": {"expires_at": new_expires}},
+            return_document=True
+        )
+        return doc_to_session(result) if result else None
+    
+    async def delete(self, session_id: str) -> bool:
+        result = await self.col.delete_one({"session_id": session_id})
+        return result.deleted_count > 0
+    
+    async def delete_all_for_user(self, userid: str) -> int:
+        result = await self.col.delete_many({"userid": userid})
+        return result.deleted_count
+
+
 # ─── FastAPI Lifespan Integration ────────────────────────────────────────────
 
 @asynccontextmanager
@@ -253,3 +304,7 @@ def get_credits_repo() -> CreditsRepository:
 
 def get_ocr_repo() -> OcrRepository:
     return OcrRepository(get_db())
+
+
+def get_session_repo() -> SessionRepository:
+    return SessionRepository(get_db())
