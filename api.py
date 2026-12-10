@@ -79,6 +79,8 @@ async def broadcast_progress(job_id: str):
         "completed": job.completed,
         "failed": job.failed,
         "progress_percent": int((job.completed + job.failed) / job.total * 100) if job.total > 0 else 0,
+        "total_chars_out": job.total_chars_out,
+        "total_tokens_est": job.total_tokens_est,
         "items": [
             {
                 "id": item.id,
@@ -86,7 +88,9 @@ async def broadcast_progress(job_id: str):
                 "status": item.status.value,
                 "progress": item.progress,
                 "error": item.error,
-                "result": item.result if item.status == ItemStatus.DONE else None
+                "result": item.result if item.status == ItemStatus.DONE else None,
+                "chars_out": item.chars_out,
+                "tokens_est": item.tokens_est,
             }
             for item in job.items
         ]
@@ -225,6 +229,8 @@ class JobStatusResponse(BaseModel):
     created_at: str
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
+    total_chars_out: int = 0
+    total_tokens_est: int = 0
 
 class PredictResponse(BaseModel):
     filename: str
@@ -386,7 +392,9 @@ async def get_job_status(job_id: str):
         ],
         "created_at": job.created_at.isoformat(),
         "started_at": job.started_at.isoformat() if job.started_at else None,
-        "completed_at": job.completed_at.isoformat() if job.completed_at else None
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "total_chars_out": job.total_chars_out,
+        "total_tokens_est": job.total_tokens_est,
     }
 
 @app.websocket("/ws/{job_id}")
@@ -469,6 +477,14 @@ async def process_job(job_id: str, files: List[tuple], options: Dict, language: 
             await broadcast_progress(job_id)
             
             item.result = result
+            # Compute token/char metrics for this item
+            from job_store import _compute_metrics
+            chars, tokens = _compute_metrics(result)
+            item.chars_out = chars
+            item.tokens_est = tokens
+            # Aggregate to job
+            job.total_chars_out += chars
+            job.total_tokens_est += tokens
             item.status = ItemStatus.DONE
             item.progress = 100
             job.completed += 1

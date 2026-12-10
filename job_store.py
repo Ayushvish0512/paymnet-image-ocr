@@ -38,6 +38,9 @@ class JobItem:
     progress: int = 0
     result: Optional[Dict] = None
     error: Optional[str] = None
+    # Token/character metrics (computed from result)
+    chars_out: int = 0
+    tokens_est: int = 0
 
 
 @dataclass
@@ -51,6 +54,9 @@ class Job:
     total: int = 0
     completed: int = 0
     failed: int = 0
+    # Aggregated metrics
+    total_chars_out: int = 0
+    total_tokens_est: int = 0
 
 
 # In-memory job store, mirrored to disk so jobs survive restarts/sleep.
@@ -69,6 +75,7 @@ def _job_to_dict(job: "Job") -> Dict[str, Any]:
             {
                 "id": it.id, "filename": it.filename, "status": it.status.value,
                 "progress": it.progress, "result": it.result, "error": it.error,
+                "chars_out": it.chars_out, "tokens_est": it.tokens_est,
             }
             for it in job.items
         ],
@@ -76,18 +83,36 @@ def _job_to_dict(job: "Job") -> Dict[str, Any]:
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
         "total": job.total, "completed": job.completed, "failed": job.failed,
+        "total_chars_out": job.total_chars_out, "total_tokens_est": job.total_tokens_est,
     }
+
+
+def _compute_metrics(result: Optional[Dict]) -> tuple[int, int]:
+    """Return (chars_out, tokens_est) from an OCR result dict.
+    Rough heuristic: 4 chars ≈ 1 token for English text."""
+    if not result:
+        return 0, 0
+    # Serialize the whole result to JSON and count chars
+    try:
+        txt = json.dumps(result, ensure_ascii=False)
+    except Exception:
+        txt = str(result)
+    chars = len(txt)
+    tokens = max(1, (chars + 3) // 4)
+    return chars, tokens
 
 
 def _job_from_dict(d: Dict[str, Any]) -> "Job":
     job = Job(
         id=d["id"], status=JobStatus(d["status"]),
         total=d.get("total", 0), completed=d.get("completed", 0), failed=d.get("failed", 0),
+        total_chars_out=d.get("total_chars_out", 0), total_tokens_est=d.get("total_tokens_est", 0),
     )
     job.items = [
         JobItem(
             id=it["id"], filename=it["filename"], status=ItemStatus(it["status"]),
             progress=it.get("progress", 0), result=it.get("result"), error=it.get("error"),
+            chars_out=it.get("chars_out", 0), tokens_est=it.get("tokens_est", 0),
         )
         for it in d.get("items", [])
     ]
