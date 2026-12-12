@@ -210,18 +210,24 @@ def save_temp_image(file: UploadFile) -> str:
             os.unlink(tmp_path)
             raise HTTPException(status_code=413, detail=f"File too large. Max {MAX_FILE_SIZE // (1024*1024)} MB")
         
-        img = Image.open(io.BytesIO(contents))
-        img.verify()
-        
-        img = Image.open(io.BytesIO(contents))
-        img = img.convert("RGB")
-        img.save(tmp_path)
+        if ext == ".pdf":
+            # PDF: save directly, Mirage handles PDF natively
+            with open(tmp_path, "wb") as f:
+                f.write(contents)
+        else:
+            # Image: verify and convert with PIL
+            img = Image.open(io.BytesIO(contents))
+            img.verify()
+            
+            img = Image.open(io.BytesIO(contents))
+            img = img.convert("RGB")
+            img.save(tmp_path)
         
         return tmp_path
     except Exception as e:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
-        raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Invalid file: {str(e)}")
 
 # ─── Default payment form schema ────
 DEFAULT_FORM_SCHEMA = {
@@ -456,6 +462,49 @@ async def get_my_credits(current_user: User = Depends(get_current_user)):
     }
 
 
+class CreditPurchaseRequest(BaseModel):
+    userid: str
+    credits: int
+    plan_id: str
+    stripe_session_id: str
+    payment_intent_id: Optional[str] = None
+    amount_paid: int
+    currency: str
+
+
+@app.post("/credits/purchase")
+async def purchase_credits(req: CreditPurchaseRequest):
+    """Add purchased credits to user account (called from Stripe webhook)"""
+    # Verify user exists
+    user = await get_user_repo().get_by_userid(req.userid)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Add credits with transaction record
+    credits = await get_credits_repo().add_credits(
+        userid=req.userid,
+        amount=req.credits,
+        description=f"Purchased {req.credits} credits ({req.plan_id})",
+        reference_id=req.stripe_session_id,
+    )
+    
+    # Update tier based on total purchased
+    if credits.total_purchased >= 200:
+        await get_credits_repo().set_tier(req.userid, CreditTier.ENTERPRISE)
+    elif credits.total_purchased >= 100:
+        await get_credits_repo().set_tier(req.userid, CreditTier.PRO)
+    elif credits.total_purchased >= 50:
+        await get_credits_repo().set_tier(req.userid, CreditTier.STARTER)
+    
+    return {
+        "success": True,
+        "current_balance": credits.current_balance,
+        "total_purchased": credits.total_purchased,
+        "total_used": credits.total_used,
+        "tier": credits.tier.value,
+    }
+
+
 # ─── Job Endpoints (Protected) ───────────────────────────────────────────────
 
 @app.post("/jobs", response_model=JobCreateResponse)
@@ -510,18 +559,24 @@ async def create_job(
                 os.unlink(tmp_path)
                 raise HTTPException(status_code=413, detail=f"File too large. Max {MAX_FILE_SIZE // (1024*1024)} MB")
             
-            img = Image.open(io.BytesIO(contents))
-            img.verify()
-            
-            img = Image.open(io.BytesIO(contents))
-            img = img.convert("RGB")
-            img.save(tmp_path)
+            if ext == ".pdf":
+                # PDF: save directly, Mirage handles PDF natively
+                with open(tmp_path, "wb") as f:
+                    f.write(contents)
+            else:
+                # Image: verify and convert with PIL
+                img = Image.open(io.BytesIO(contents))
+                img.verify()
+                
+                img = Image.open(io.BytesIO(contents))
+                img = img.convert("RGB")
+                img.save(tmp_path)
             
             temp_files.append((file.filename, tmp_path))
         except Exception as e:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
-            raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Invalid file: {str(e)}")
     
     # Create job - use first frontend upload ID as job_id if provided
     if frontend_ids and len(frontend_ids) > 0:
