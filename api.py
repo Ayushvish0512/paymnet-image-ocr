@@ -347,7 +347,7 @@ async def get_current_user(
 
 
 @app.post("/auth/register", response_model=UserResponse)
-async def register(req: RegisterRequest, response: Response):
+async def register(req: RegisterRequest, response: Response, request: Request):
     # Check if email exists
     existing = await get_user_repo().get_by_email(req.email)
     if existing:
