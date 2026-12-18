@@ -312,7 +312,9 @@ from passlib.context import CryptContext
 from datetime import timedelta
 from fastapi import Cookie, Response, Request
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# Use bcrypt_sha256 to avoid 72-byte bcrypt limit on Python 3.14+
+# This pre-hashes with SHA-256 (32 bytes) before bcrypt
+pwd_context = CryptContext(schemes=["bcrypt_sha256"], deprecated="auto")
 SESSION_COOKIE_NAME = "session_id"
 
 def hash_password(password: str) -> str:
