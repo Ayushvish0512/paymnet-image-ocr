@@ -309,12 +309,14 @@ async def health():
 
 # ─── Auth Endpoints (Session-based) ────────────────────────────────────────────
 from passlib.context import CryptContext
+from passlib.hash import pbkdf2_sha256
 from datetime import timedelta
 from fastapi import Cookie, Response, Request
+import hashlib
 
-# Use bcrypt_sha256 to avoid 72-byte bcrypt limit on Python 3.14+
-# This pre-hashes with SHA-256 (32 bytes) before bcrypt
-pwd_context = CryptContext(schemes=["bcrypt_sha256"], deprecated="auto")
+# Use PBKDF2-SHA256 instead of bcrypt to avoid 72-byte limit on Python 3.14
+# PBKDF2-SHA256 has no practical password length limit and is secure
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 SESSION_COOKIE_NAME = "session_id"
 
 def hash_password(password: str) -> str:
