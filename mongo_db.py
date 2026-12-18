@@ -35,10 +35,10 @@ _db: Optional[AsyncIOMotorDatabase] = None
 
 
 def get_mongo_uri() -> str:
-    """Read MongoDB URI from env (Render sets MONGODB_URI)."""
-    uri = os.getenv("MONGODB_URI")
+    """Read MongoDB URI from env (Render sets MONGODB_URL)."""
+    uri = os.getenv("MONGODB_URL")
     if not uri:
-        raise RuntimeError("MONGODB_URI environment variable not set")
+        raise RuntimeError("MONGODB_URL environment variable not set")
     return uri
 
 
